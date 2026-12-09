@@ -7,7 +7,11 @@
 //   close above EMA12, and the close at least 2% above EMA48. That 2% gap is the
 //   whole point: it keeps the bot out of chop, where the 0.3% fee per trade and
 //   whipsaw exits eat the account (the naive momentum baseline scores 0.62).
-// - Size is 30% of total holdings per entry, one entry per asset per trend.
+// - Size scales with trend strength: 30% of total holdings at the minimum
+//   2% gap, up to 60% for very strong trends (gap >= 8%); one entry per
+//   asset per trend. Strong trends persist, so sizing into them raises the
+//   final balance; weak trends stay at the base size and the drawdown cost
+//   stays small.
 // - Exit when the trend breaks (EMA12 under EMA48, or the close under EMA48),
 //   or when total equity gives back 4% from its peak (crash guard, sells all).
 // - After an exit, a 32-step (8h) cooldown per asset blocks whipsaw re-entry.
@@ -30,7 +34,6 @@ const SCALE = 1_000_000n;
 const START_BTC = 1_000_000_000_000n; // 1 BTC in pBTC
 
 const ENTRY_GAP_BP = 200n; // close must sit >= 2% above EMA48 to enter
-const BUY_PCT = 30; // % of total holdings per entry
 const COOLDOWN_STEPS = 32; // 8h after an exit before re-entering an asset
 const GUARD_BP = 400n; // exit everything if equity gives back 4% from peak
 const SAFETY_STEP = 72; // step by which a trade must have filled
@@ -226,14 +229,20 @@ function decide(line: string): object {
   if (v.cool === 0 && v.pend === null && v.ema12 !== null && v.ema48 !== null) {
     const gapOk = (k * SCALE - v.ema48) * 10000n >= v.ema48 * ENTRY_GAP_BP;
     if (v.ema12 > v.ema48 && k * SCALE > v.ema12 && gapOk) {
-      const spend = (totalHoldings() * BigInt(BUY_PCT)) / 100n;
+      // Strength-scaled sizing: 30% at the minimum gap, +1% per 20bp of
+      // extra gap, capped at 60%. The gap is measured in basis points of
+      // EMA48, so this is exact integer math (gapBp is a plain number only
+      // after the BigInt division, which is the same value either way).
+      const gapBp = Number(((k * SCALE - v.ema48) * 10000n) / v.ema48);
+      const pct = Math.min(60, 30 + Math.floor((gapBp - 200) / 20));
+      const spend = (totalHoldings() * BigInt(pct)) / 100n;
       if (spend > 0n && spend <= bal - pendingBuySpend) {
         pending.push({ asset: a, side: 'buy', spend, qty: 0n, t: tt });
         pendingBuySpend += spend;
         v.pend = { side: 'buy', t: tt };
         v.entry = k;
         v.safety = false;
-        return { action: 'buy', pct: BUY_PCT };
+        return { action: 'buy', pct };
       }
     } else if (
       !safetyDone &&
